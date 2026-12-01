@@ -1,0 +1,592 @@
+name: Build YouTube Pro VN APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: "YouTube Pro VN"
+  APP_ID: "vn.youtubepro.noads"
+  APK_FILENAME: "YouTube-Pro-VN.apk"
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 1. Tải mã nguồn từ Repo
+        uses: actions/checkout@v4
+
+      - name: 2. Cài đặt Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 3. Cài đặt Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: 4. Chuẩn bị thư mục web (index.html)
+        run: |
+          if [ ! -f "index.html" ]; then
+            echo "Lỗi: Không tìm thấy file index.html ở thư mục gốc Repo!"
+            exit 1
+          fi
+          mkdir -p www
+          cp index.html www/index.html
+
+      - name: 5. Khởi tạo dự án Capacitor Android
+        run: |
+          npm init -y
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+
+          cat << EOF > capacitor.config.json
+          {
+            "appId": "${APP_ID}",
+            "appName": "${APP_NAME}",
+            "webDir": "www",
+            "server": {
+              "androidScheme": "https",
+              "cleartext": true
+            },
+            "android": {
+              "allowMixedContent": true,
+              "backgroundColor": "#ffffff"
+            }
+          }
+          EOF
+
+          npx cap add android
+          npx cap sync android
+
+      - name: 6. Cấp quyền Micro, Chạy nền (Foreground Service) & PiP trong AndroidManifest.xml
+        run: |
+          python3 - << 'PYEOF'
+          p = "android/app/src/main/AndroidManifest.xml"
+          c = open(p, encoding="utf-8").read()
+          perms = '''
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <queries>
+                  <intent><action android:name="android.speech.RecognitionService" /></intent>
+                  <intent><action android:name="android.speech.action.RECOGNIZE_SPEECH" /></intent>
+              </queries>
+          '''
+          if "FOREGROUND_SERVICE_MEDIA_PLAYBACK" not in c:
+              c = c.replace("<application", perms + "\n    <application", 1)
+          if "usesCleartextTraffic" not in c:
+              c = c.replace("<application", '<application android:usesCleartextTraffic="true" android:hardwareAccelerated="true"', 1)
+          if "supportsPictureInPicture" not in c:
+              c = c.replace("<activity", '<activity android:supportsPictureInPicture="true" android:resizeableActivity="true"', 1)
+
+          service_decl = '''
+              <service
+                  android:name=".MediaBgService"
+                  android:enabled="true"
+                  android:exported="false"
+                  android:foregroundServiceType="mediaPlayback" />
+          '''
+          if "MediaBgService" not in c:
+              c = c.replace("</application>", service_decl + "\n    </application>", 1)
+
+          open(p, "w", encoding="utf-8").write(c)
+          PYEOF
+
+      - name: 7. Tích hợp MediaBgService (Chạy nền tắt màn hình), AndroidYT, AndroidVoice & PiP
+        run: |
+          PKG_PATH=$(echo "$APP_ID" | tr '.' '/')
+          JAVA_DIR="android/app/src/main/java/${PKG_PATH}"
+          mkdir -p "$JAVA_DIR"
+
+          cat << 'SERVEOF' > "${JAVA_DIR}/MediaBgService.java"
+          package vn.youtubepro.noads;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+
+          public class MediaBgService extends Service {
+              public static final String CHANNEL_ID = "ytpro_bg_playback";
+              public static final String ACTION_START = "ACTION_START_BG";
+              public static final String ACTION_STOP = "ACTION_STOP_BG";
+              public static final String ACTION_BROADCAST_CTRL = "vn.youtubepro.noads.BG_CONTROL";
+              private static final int NOTIF_ID = 20261;
+
+              private PowerManager.WakeLock wakeLock;
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  createChannel();
+                  PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                  if (pm != null) {
+                      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "YouTubeProVN::BgMediaLock");
+                      wakeLock.setReferenceCounted(false);
+                  }
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent == null) return START_NOT_STICKY;
+                  String action = intent.getAction();
+
+                  if (ACTION_STOP.equals(action)) {
+                      releaseLock();
+                      stopForeground(true);
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+
+                  if ("CTRL_TOGGLE".equals(action) || "CTRL_NEXT".equals(action) || "CTRL_STOP".equals(action)) {
+                      String cmd = "CTRL_TOGGLE".equals(action) ? "toggle" : ("CTRL_NEXT".equals(action) ? "next" : "stop");
+                      Intent b = new Intent(ACTION_BROADCAST_CTRL);
+                      b.setPackage(getPackageName());
+                      b.putExtra("cmd", cmd);
+                      sendBroadcast(b);
+                      if ("stop".equals(cmd)) {
+                          releaseLock();
+                          stopForeground(true);
+                          stopSelf();
+                      }
+                      return START_STICKY;
+                  }
+
+                  String title = intent.getStringExtra("title");
+                  String channel = intent.getStringExtra("channel");
+                  if (title == null || title.isEmpty()) title = "YouTube Pro VN";
+                  if (channel == null || channel.isEmpty()) channel = "Đang phát nhạc nền";
+
+                  if (wakeLock != null && !wakeLock.isHeld()) {
+                      try { wakeLock.acquire(4 * 60 * 60 * 1000L); } catch (Exception ignored) {}
+                  }
+
+                  Notification notif = buildNotification(title, channel);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                  } else {
+                      startForeground(NOTIF_ID, notif);
+                  }
+                  return START_STICKY;
+              }
+
+              private Notification buildNotification(String title, String channel) {
+                  int piFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                      ? (PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)
+                      : PendingIntent.FLAG_UPDATE_CURRENT;
+
+                  Intent openIntent = new Intent(this, MainActivity.class);
+                  openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  PendingIntent contentPi = PendingIntent.getActivity(this, 0, openIntent, piFlags);
+
+                  Intent toggleIntent = new Intent(this, MediaBgService.class);
+                  toggleIntent.setAction("CTRL_TOGGLE");
+                  PendingIntent togglePi = PendingIntent.getService(this, 1, toggleIntent, piFlags);
+
+                  Intent nextIntent = new Intent(this, MediaBgService.class);
+                  nextIntent.setAction("CTRL_NEXT");
+                  PendingIntent nextPi = PendingIntent.getService(this, 2, nextIntent, piFlags);
+
+                  Intent stopIntent = new Intent(this, MediaBgService.class);
+                  stopIntent.setAction("CTRL_STOP");
+                  PendingIntent stopPi = PendingIntent.getService(this, 3, stopIntent, piFlags);
+
+                  Notification.Builder nb = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                      ? new Notification.Builder(this, CHANNEL_ID)
+                      : new Notification.Builder(this);
+
+                  nb.setContentTitle(title)
+                    .setContentText(channel + " • Đang chạy nền")
+                    .setSmallIcon(android.R.drawable.ic_media_play)
+                    .setOngoing(true)
+                    .setContentIntent(contentPi)
+                    .addAction(android.R.drawable.ic_media_pause, "Phát/Dừng", togglePi)
+                    .addAction(android.R.drawable.ic_media_next, "Tiếp", nextPi)
+                    .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Tắt", stopPi);
+
+                  return nb.build();
+              }
+
+              private void createChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationChannel ch = new NotificationChannel(
+                          CHANNEL_ID,
+                          "Phát nhạc nền YouTube Pro",
+                          NotificationManager.IMPORTANCE_LOW
+                      );
+                      ch.setDescription("Giữ nhạc tiếp tục phát khi tắt màn hình hoặc thoát ứng dụng");
+                      ch.setShowBadge(false);
+                      NotificationManager nm = getSystemService(NotificationManager.class);
+                      if (nm != null) nm.createNotificationChannel(ch);
+                  }
+              }
+
+              private void releaseLock() {
+                  if (wakeLock != null && wakeLock.isHeld()) {
+                      try { wakeLock.release(); } catch (Exception ignored) {}
+                  }
+              }
+
+              @Override
+              public void onDestroy() {
+                  releaseLock();
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+          }
+          SERVEOF
+
+          cat << 'JAVAEOF' > "${JAVA_DIR}/MainActivity.java"
+          package vn.youtubepro.noads;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.PictureInPictureParams;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.speech.RecognizerIntent;
+          import android.util.Rational;
+          import android.view.View;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.widget.Toast;
+
+          import androidx.activity.result.ActivityResultLauncher;
+          import androidx.activity.result.contract.ActivityResultContracts;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+
+          import com.getcapacitor.BridgeActivity;
+
+          import org.json.JSONObject;
+
+          import java.io.BufferedReader;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+
+          public class MainActivity extends BridgeActivity {
+              private ActivityResultLauncher<Intent> voiceLauncher;
+              private volatile boolean bgPlaybackActive = false;
+              private volatile boolean bgEnabledPref = true;
+              private boolean notifPermAsked = false;
+
+              private final BroadcastReceiver bgControlReceiver = new BroadcastReceiver() {
+                  @Override
+                  public void onReceive(Context context, Intent intent) {
+                      if (intent == null) return;
+                      String cmd = intent.getStringExtra("cmd");
+                      if (cmd != null && getBridge() != null && getBridge().getWebView() != null) {
+                          final String safeCmd = JSONObject.quote(cmd);
+                          runOnUiThread(() -> getBridge().getWebView().evaluateJavascript(
+                              "window.onAndroidBgAction && window.onAndroidBgAction(" + safeCmd + ");",
+                              null
+                          ));
+                      }
+                  }
+              };
+
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  voiceLauncher = registerForActivityResult(
+                      new ActivityResultContracts.StartActivityForResult(),
+                      result -> {
+                          if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+                              ArrayList<String> matches = result.getData().getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                              if (matches != null && !matches.isEmpty()) {
+                                  String safeJs = JSONObject.quote(matches.get(0));
+                                  runOnUiThread(() -> {
+                                      if (getBridge() != null && getBridge().getWebView() != null) {
+                                          getBridge().getWebView().evaluateJavascript(
+                                              "window.onNativeVoiceResult && window.onNativeVoiceResult(" + safeJs + ");",
+                                              null
+                                          );
+                                      }
+                                  });
+                              }
+                          }
+                      }
+                  );
+
+                  IntentFilter filter = new IntentFilter(MediaBgService.ACTION_BROADCAST_CTRL);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      registerReceiver(bgControlReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+                  } else {
+                      registerReceiver(bgControlReceiver, filter);
+                  }
+
+                  if (getBridge() != null && getBridge().getWebView() != null) {
+                      WebView wv = getBridge().getWebView();
+                      WebSettings s = wv.getSettings();
+                      s.setMediaPlaybackRequiresUserGesture(false);
+                      s.setDomStorageEnabled(true);
+                      s.setDatabaseEnabled(true);
+                      wv.addJavascriptInterface(new VoiceBridge(), "AndroidVoice");
+                      wv.addJavascriptInterface(new DirectYouTubeBridge(), "AndroidYT");
+                      wv.addJavascriptInterface(new BackgroundBridge(), "AndroidBG");
+                  }
+              }
+
+              private void keepWebViewAliveForBackground() {
+                  if (bgPlaybackActive && bgEnabledPref && getBridge() != null && getBridge().getWebView() != null) {
+                      WebView wv = getBridge().getWebView();
+                      wv.onResume();
+                      wv.resumeTimers();
+                      wv.dispatchWindowVisibilityChanged(View.VISIBLE);
+                  }
+              }
+
+              @Override
+              public void onPause() {
+                  super.onPause();
+                  keepWebViewAliveForBackground();
+              }
+
+              @Override
+              public void onStop() {
+                  super.onStop();
+                  keepWebViewAliveForBackground();
+              }
+
+              @Override
+              public void onDestroy() {
+                  try { unregisterReceiver(bgControlReceiver); } catch (Exception ignored) {}
+                  try {
+                      Intent stopIntent = new Intent(this, MediaBgService.class);
+                      stopIntent.setAction(MediaBgService.ACTION_STOP);
+                      startService(stopIntent);
+                  } catch (Exception ignored) {}
+                  super.onDestroy();
+              }
+
+              public class BackgroundBridge {
+                  @JavascriptInterface
+                  public void updatePlayback(final boolean playing, final String title, final String channel, final boolean bgEnabled) {
+                      bgPlaybackActive = playing;
+                      bgEnabledPref = bgEnabled;
+                      runOnUiThread(() -> {
+                          try {
+                              if (playing && bgEnabled) {
+                                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notifPermAsked) {
+                                      notifPermAsked = true;
+                                      if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                                          ActivityCompat.requestPermissions(MainActivity.this, new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1002);
+                                      }
+                                  }
+                                  Intent svc = new Intent(MainActivity.this, MediaBgService.class);
+                                  svc.setAction(MediaBgService.ACTION_START);
+                                  svc.putExtra("title", title);
+                                  svc.putExtra("channel", channel);
+                                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                      startForegroundService(svc);
+                                  } else {
+                                      startService(svc);
+                                  }
+                              } else {
+                                  Intent svc = new Intent(MainActivity.this, MediaBgService.class);
+                                  svc.setAction(MediaBgService.ACTION_STOP);
+                                  startService(svc);
+                              }
+                          } catch (Exception ignored) {}
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void enterPip() {
+                      runOnUiThread(() -> {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              try {
+                                  PictureInPictureParams params = new PictureInPictureParams.Builder()
+                                      .setAspectRatio(new Rational(16, 9))
+                                      .build();
+                                  enterPictureInPictureMode(params);
+                              } catch (Exception e) {
+                                  Toast.makeText(MainActivity.this, "Thiết bị chưa bật quyền Cửa sổ nổi (PiP)", Toast.LENGTH_SHORT).show();
+                              }
+                          } else {
+                              Toast.makeText(MainActivity.this, "Cửa sổ nổi ngoài app yêu cầu Android 8 trở lên", Toast.LENGTH_SHORT).show();
+                          }
+                      });
+                  }
+              }
+
+              public class VoiceBridge {
+                  @JavascriptInterface
+                  public void startVoice() {
+                      runOnUiThread(() -> {
+                          if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                              ActivityCompat.requestPermissions(MainActivity.this, new String[]{Manifest.permission.RECORD_AUDIO}, 1001);
+                              Toast.makeText(MainActivity.this, "Hãy chọn Cho phép Micro rồi bấm lại", Toast.LENGTH_SHORT).show();
+                              return;
+                          }
+                          try {
+                              Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                              i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                              i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "vi-VN");
+                              i.putExtra(RecognizerIntent.EXTRA_PROMPT, "Nói tên bài hát hoặc video...");
+                              voiceLauncher.launch(i);
+                          } catch (Exception e) {
+                              Toast.makeText(MainActivity.this, "Thiết bị chưa bật Google Voice Search", Toast.LENGTH_LONG).show();
+                          }
+                      });
+                  }
+              }
+
+              public class DirectYouTubeBridge {
+                  @JavascriptInterface
+                  public void post(final String cbId, final String urlStr, final String jsonBody, final String userAgent) {
+                      new Thread(() -> {
+                          HttpURLConnection conn = null;
+                          try {
+                              URL url = new URL(urlStr);
+                              conn = (HttpURLConnection) url.openConnection();
+                              conn.setRequestMethod("POST");
+                              conn.setConnectTimeout(10000);
+                              conn.setReadTimeout(12000);
+                              conn.setDoOutput(true);
+                              conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                              conn.setRequestProperty("Accept-Language", "vi-VN,vi;q=0.9");
+                              conn.setRequestProperty("Origin", "https://www.youtube.com");
+                              conn.setRequestProperty("Referer", "https://www.youtube.com/");
+                              conn.setRequestProperty("User-Agent", (userAgent != null && !userAgent.isEmpty())
+                                  ? userAgent
+                                  : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+
+                              try (OutputStream os = conn.getOutputStream()) {
+                                  os.write(jsonBody.getBytes(StandardCharsets.UTF_8));
+                              }
+
+                              int code = conn.getResponseCode();
+                              InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+                              BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+                              StringBuilder sb = new StringBuilder();
+                              String line;
+                              while ((line = br.readLine()) != null) sb.append(line);
+                              br.close();
+
+                              final String respText = sb.toString();
+                              final boolean ok = (code >= 200 && code < 400);
+                              runOnUiThread(() -> {
+                                  if (getBridge() != null && getBridge().getWebView() != null) {
+                                      String js = ok
+                                          ? "window.__ytBridgeResolve && window.__ytBridgeResolve(" + JSONObject.quote(cbId) + "," + JSONObject.quote(respText) + ",null);"
+                                          : "window.__ytBridgeResolve && window.__ytBridgeResolve(" + JSONObject.quote(cbId) + ",null," + JSONObject.quote("HTTP " + code) + ");";
+                                      getBridge().getWebView().evaluateJavascript(js, null);
+                                  }
+                              });
+                          } catch (Exception e) {
+                              final String err = e.getMessage() != null ? e.getMessage() : "Network error";
+                              runOnUiThread(() -> {
+                                  if (getBridge() != null && getBridge().getWebView() != null) {
+                                      getBridge().getWebView().evaluateJavascript(
+                                          "window.__ytBridgeResolve && window.__ytBridgeResolve(" + JSONObject.quote(cbId) + ",null," + JSONObject.quote(err) + ");",
+                                          null
+                                      );
+                                  }
+                              });
+                          } finally {
+                              if (conn != null) conn.disconnect();
+                          }
+                      }).start();
+                  }
+              }
+          }
+          JAVAEOF
+
+          sed -i "s/package vn.youtubepro.noads;/package ${APP_ID};/" "${JAVA_DIR}/MediaBgService.java"
+          sed -i "s/package vn.youtubepro.noads;/package ${APP_ID};/" "${JAVA_DIR}/MainActivity.java"
+          sed -i "s/vn.youtubepro.noads.BG_CONTROL/${APP_ID}.BG_CONTROL/" "${JAVA_DIR}/MediaBgService.java"
+
+      - name: 8. Gắn Icon riêng (icon.png) vào toàn bộ độ phân giải Android
+        run: |
+          pip install --quiet pillow
+          python3 - << 'PYEOF'
+          import os, shutil
+          from PIL import Image, ImageDraw
+
+          res_dir = "android/app/src/main/res"
+          anydpi = os.path.join(res_dir, "mipmap-anydpi-v26")
+          if os.path.exists(anydpi):
+              shutil.rmtree(anydpi)
+
+          if os.path.exists("icon.png"):
+              img = Image.open("icon.png").convert("RGBA")
+          else:
+              img = Image.new("RGBA", (512, 512), (27, 27, 27, 255))
+              draw = ImageDraw.Draw(img)
+              draw.rounded_rectangle([96, 96, 416, 416], radius=90, fill=(224, 24, 34, 255))
+              draw.polygon([(204, 186), (204, 326), (324, 256)], fill=(255, 255, 255, 255))
+
+          sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192
+          }
+          for folder, size in sizes.items():
+              out = os.path.join(res_dir, folder)
+              os.makedirs(out, exist_ok=True)
+              r = img.resize((size, size), Image.Resampling.LANCZOS)
+              r.save(os.path.join(out, "ic_launcher.png"))
+              r.save(os.path.join(out, "ic_launcher_round.png"))
+              r.save(os.path.join(out, "ic_launcher_foreground.png"))
+          PYEOF
+
+      - name: 9. Biên dịch file APK Android
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk "../${APK_FILENAME}"
+
+      - name: 10. Lưu file APK & SQL vào GitHub Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: YouTube-Pro-VN-APK
+          path: |
+            ${{ env.APK_FILENAME }}
+            supabase_schema.sql
+
+      - name: 11. Xuất bản APK ra mục Releases để tải thẳng về điện thoại
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v4.0.${{ github.run_number }}
+          name: "YouTube Pro VN v4.0 (Full Cài Đặt + CSDL 12 Bảng + Chạy Nền + Vuốt Thu Nhỏ) - Build #${{ github.run_number }}"
+          body: "Tích hợp Chạy nền tắt màn hình (Android Foreground Service + nút điều khiển thông báo), Vuốt xuống thu nhỏ thành cửa sổ nổi phát LIVE, Cửa sổ nổi PiP ngoài app, Đăng ký/Đăng nhập tài khoản và nguồn YouTube gốc 0 QC."
+          files: |
+            ${{ env.APK_FILENAME }}
+            supabase_schema.sql
